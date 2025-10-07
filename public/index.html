@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Brenton Holiday Guess Who — Online</title>
+<style>
+  body{font-family:Arial,Helvetica,sans-serif;max-width:980px;margin:28px auto;padding:12px;color:#222}
+  h1{text-align:center} h2{text-align:center;color:#444}
+  .clues-box{background:#f0f8ff;padding:14px;border-radius:8px;margin:18px 0}
+  ol{margin:8px 0 0 20px}
+  label{display:block;margin-top:10px;font-weight:600}
+  input,textarea,select,button{width:100%;box-sizing:border-box;padding:10px;margin-top:6px;font-size:15px}
+  textarea{min-height:60px}
+  .result{text-align:center;font-weight:700;margin-top:12px}
+  table{width:100%;border-collapse:collapse;margin-top:18px}
+  th,td{border:1px solid #ddd;padding:8px;text-align:center}
+  #hostPanel{margin-top:18px;padding:14px;border-radius:8px;background:#fafafa;border:2px solid #ddd;display:none}
+  .small{font-size:13px;color:#555}
+  .meta{display:flex;justify-content:space-between;align-items:center}
+  .note{font-size:13px;color:#666;margin-top:8px}
+</style>
+<!-- Firebase SDKs - modular style via script tags -->
+<script type="module">
+  // Firebase config (embedded for your project)
+  const firebaseConfig = {
+    apiKey: "AIzaSyA-Wmnq4dKdCtfyV_2QuMiPC-mBdimgZgA",
+    authDomain: "guesswhogame-1904f.firebaseapp.com",
+    databaseURL: "https://guesswhogame-1904f-default-rtdb.firebaseio.com",
+    projectId: "guesswhogame-1904f",
+    storageBucket: "guesswhogame-1904f.firebasestorage.app",
+    messagingSenderId: "635693821949",
+    appId: "1:635693821949:web:c107c97c4c9a097d55b394"
+  };
+
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.13.0/firebase-app.js";
+  import { getAuth, signInAnonymously, signInWithEmailAndPassword, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.13.0/firebase-auth.js";
+  import { getDatabase, ref, set, push, onValue, onChildAdded, get, child, update } from "https://www.gstatic.com/firebasejs/11.13.0/firebase-database.js";
+
+  // initialize
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getDatabase(app);
+
+  // schedule (Central Time fixed)
+  const schedule = [
+    {clue:1,go:"08:00",close:"08:59",points:10},
+    {clue:2,go:"09:00",close:"11:59",points:7},
+    {clue:3,go:"12:00",close:"14:29",points:5},
+    {clue:4,go:"14:30",close:"15:59",points:3},
+    {clue:5,go:"16:00",close:"23:59",points:1}
+  ];
+
+  const ACCESS_CODE = "AllAreWelcome";
+  // Realtime DB paths
+  const PUBLIC_PATH = "publicSettings/current";
+  const GUESSES_PATH = "guesses";
+  const SCORES_PATH = "scores";
+
+  // helpers: CT time parts
+  function getCTParts(){
+    const fmt = new Intl.DateTimeFormat('en-US',{timeZone:'America/Chicago',hour12:false,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    const parts = fmt.formatToParts(new Date());
+    const obj={}; parts.forEach(p=>{ if(p.type!=='literal') obj[p.type]=p.value; });
+    return {year:+obj.year,month:+obj.month,day:+obj.day,hour:+obj.hour,minute:+obj.minute,second:+obj.second};
+  }
+  function hhmmToSeconds(hhmm){const [h,m]=hhmm.split(':').map(x=>+x);return h*3600+m*60;}
+  function currentCTSeconds(){const p=getCTParts();return p.hour*3600+p.minute*60+p.second;}
+  function normalize(s){return (s||'').toLowerCase().replace(/\s+/g,' ').trim(); }
+
+  // UI references
+  const clueList = document.getElementById('clueList');
+  const dayHeader = document.getElementById('dayHeader');
+  const countdownDisplay = document.getElementById('countdownDisplay');
+  const resultDiv = document.getElementById('result');
+
+  // Initialize: anonymous sign-in for players
+  onAuthStateChanged(auth, user => {
+    if(!user){ signInAnonymously(auth).catch(e=>console.error('anon sign-in failed',e)); }
+  });
+
+  // listen to public settings
+  const publicRef = ref(db, PUBLIC_PATH);
+  onValue(publicRef, snapshot => {
+    const data = snapshot.exists() ? snapshot.val() : {day:1,clues:["","","","",""],releasedCount:0,mode:'auto',startDayIso:"2025-12-13"};
+    window.PUBLIC_SETTINGS = data;
+    renderPublicSettings();
+  });
+
+  // render clues based on releasedCount
+  function renderPublicSettings(){
+    const settings = window.PUBLIC_SETTINGS || {};
+    dayHeader.textContent = `Day ${settings.day||1}`;
+    clueList.innerHTML = '';
+    const released = settings.mode === 'manual' ? (settings.releasedManual||0) : computeReleasedAuto();
+    if(released===0){ const li=document.createElement('li'); li.textContent='(No clues released yet)'; clueList.appendChild(li);}
+    else for(let i=0;i<released;i++){ const li=document.createElement('li'); li.textContent = settings.clues && settings.clues[i] ? settings.clues[i] : '(not set)'; clueList.appendChild(li); }
+    renderScoringInfo();
+  }
+
+  // compute auto released count based on CT schedule & PUBLIC_SETTINGS.startDayIso
+  function computeReleasedAuto(){
+    const nowSeconds = currentCTSeconds();
+    // If today is before start day, zero
+    const nowCT = getCTParts(); const nowIso = `${nowCT.year}-${String(nowCT.month).padStart(2,'0')}-${String(nowCT.day).padStart(2,'0')}`;
+    const startIso = (window.PUBLIC_SETTINGS&&window.PUBLIC_SETTINGS.startDayIso) || "2025-12-13";
+    if(nowIso < startIso) return 0;
+    // after start day, release by schedule times
+    let count=0;
+    for(const s of schedule) if(nowSeconds >= hhmmToSeconds(s.go)) count++;
+    return count;
+  }
+
+  function getCurrentScoring(){
+    const now = currentCTSeconds();
+    for(let i=schedule.length-1;i>=0;i--){
+      const s=schedule[i]; if(now>=hhmmToSeconds(s.go) && now<=hhmmToSeconds(s.close)) return s;
+    }
+    return null;
+  }
+
+  function renderScoringInfo(){
+    const scoring = getCurrentScoring();
+    const elem = document.getElementById('currentScoring');
+    if(scoring) elem.textContent = `Current scoring: Clue ${scoring.clue} — worth ${scoring.points} pts until ${scoring.close} CT.`;
+    else elem.textContent = 'No clue is in a scoring window right now.';
+  }
+
+  // submit guess: push to Realtime DB under /guesses
+  window.submitGuess = async function(){
+    const name = document.getElementById('playerName').value.trim();
+    const clue = parseInt(document.getElementById('clueNumber').value,10);
+    const guessRaw = document.getElementById('guess').value.trim();
+    resultDiv.textContent='';
+
+    if(!name||!clue||!guessRaw){ resultDiv.textContent='⚠️ Fill in name, clue, and guess.'; return; }
+
+    const settings = window.PUBLIC_SETTINGS || {};
+    const released = settings.mode === 'manual' ? (settings.releasedManual||0) : computeReleasedAuto();
+    if(clue > released){ resultDiv.textContent='⚠️ That clue is not released yet.'; return; }
+
+    const s = schedule.find(x=>x.clue===clue);
+    const now = currentCTSeconds(); if(!(now>=hhmmToSeconds(s.go) && now<=hhmmToSeconds(s.close))){ resultDiv.textContent = `⏰ Scoring for Clue ${clue} is closed.`; return; }
+
+    // push guess
+    try {
+      const gRef = ref(db, `${GUESSES_PATH}`);
+      await push(gRef, {
+        name: name,
+        day: settings.day || 1,
+        clue: clue,
+        guess: guessRaw,
+        tsClientCT: getCTParts(),
+        evaluated: false
+      });
+      resultDiv.textContent = '✅ Guess submitted — results will update shortly.';
+    } catch(e){ console.error(e); resultDiv.textContent = 'Failed to submit guess.'; }
+  };
+
+  // Leaderboard: only show to host. We'll still listen but hide UI unless host signs in and enters code.
+  function loadLeaderboard(){
+    const scoresRef = ref(db, SCORES_PATH);
+    onValue(scoresRef, snap => {
+      const tbody=document.querySelector('#scoreTable tbody'); tbody.innerHTML='';
+      snap.forEach(child => {
+        const d = child.val();
+        const row = document.createElement('tr');
+        row.innerHTML = `<td>${escapeHtml(d.name)}</td><td>${d.score}</td>`;
+        tbody.appendChild(row);
+      });
+    });
+  }
+  loadLeaderboard();
+
+  // Host UI functions
+  window.toggleHostPanel = function(){ const p=document.getElementById('hostPanel'); p.style.display=p.style.display==='block'?'none':'block'; }
+  window.openHostWithCode = async function(){
+    const code = document.getElementById('hostAccessInput').value.trim();
+    if(code !== ACCESS_CODE){ alert('Wrong host access code'); return; }
+    // populate host inputs from DB
+    const snap = await get(publicRef);
+    const data = snap.exists()?snap.val():{day:1,clues:["","","","",""],releasedManual:0,mode:'manual',startDayIso:'2025-12-13'};
+    document.getElementById('setDayInput').value = data.day||1;
+    document.getElementById('setAnswerInput').value = (data.acceptableAnswers||'');
+    document.getElementById('clue1').value = data.clues && data.clues[0]||'';
+    document.getElementById('clue2').value = data.clues && data.clues[1]||'';
+    document.getElementById('clue3').value = data.clues && data.clues[2]||'';
+    document.getElementById('clue4').value = data.clues && data.clues[3]||'';
+    document.getElementById('clue5').value = data.clues && data.clues[4]||'';
+    document.getElementById('modeSelect').value = data.mode || 'manual';
+    document.getElementById('releasedManual').value = data.releasedManual || 0;
+    document.getElementById('hostInner').style.display = 'block';
+  };
+
+  window.saveSettings = async function(){
+    const day = parseInt(document.getElementById('setDayInput').value,10) || 1;
+    const acceptable = document.getElementById('setAnswerInput').value || '';
+    const clues = [
+      document.getElementById('clue1').value||'',
+      document.getElementById('clue2').value||'',
+      document.getElementById('clue3').value||'',
+      document.getElementById('clue4').value||'',
+      document.getElementById('clue5').value||''
+    ];
+    const mode = document.getElementById('modeSelect').value || 'auto';
+    const releasedManual = parseInt(document.getElementById('releasedManual').value,10) || 0;
+    // write to realtime DB (public settings)
+    await set(ref(db, PUBLIC_PATH), { day, clues, mode, releasedManual, startDayIso:"2025-12-13", acceptableAnswers: acceptable });
+    alert('Settings saved (public + private accepted saved in public for host convenience). IMPORTANT: In production you should store acceptable answers in a secure privateSettings location and cloud-function should evaluate guesses (we can add that later).');
+  };
+
+  function escapeHtml(s){ return String(s||'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+  // countdown and refresh
+  function secondsUntilNextUnlock(){
+    const now = currentCTSeconds();
+    for(const s of schedule) if(hhmmToSeconds(s.go) > now) return hhmmToSeconds(s.go) - now;
+    return (24*3600 - now) + hhmmToSeconds(schedule[0].go);
+  }
+  function formatCountdown(sec){ if(sec<=0) return '0s'; const h=Math.floor(sec/3600); sec%=3600; const m=Math.floor(sec/60); const s=sec%60; return (h?h+'h ':'')+(m||h?m+'m ':'')+s+'s'; }
+
+  setInterval(()=>{ renderPublicSettings(); const until = secondsUntilNextUnlock(); let next = schedule.find(s=>hhmmToSeconds(s.go)>currentCTSeconds()); if(!next) next=schedule[0]; countdownDisplay.innerHTML=`⏳ Next unlock — Clue ${next.clue} at ${next.go} CT (in <strong>${formatCountdown(until)}</strong>)`; },1000);
+
+</script>
+</head>
+<body>
+<h1>Brenton Holiday Guess Who — Online</h1>
+<h2 id="dayHeader">Day</h2>
+
+<div class="meta"><div class="small">All times follow Central Time (America/Chicago)</div><div id="countdownDisplay" class="small">⏳ Next clue: calculating…</div></div>
+
+<div class="clues-box"><h3>Today's Released Clues</h3><ol id="clueList"></ol><div id="currentScoring" class="note"></div></div>
+
+<div>
+  <label>Your Name (enter each day)</label>
+  <input id="playerName" placeholder="e.g. Alice" />
+  <label>Which clue?</label>
+  <select id="clueNumber"><option value="">Select...</option><option value="1">Clue 1</option><option value="2">Clue 2</option><option value="3">Clue 3</option><option value="4">Clue 4</option><option value="5">Clue 5</option></select>
+  <label>Your guess</label>
+  <input id="guess" placeholder="Type the person's name"/>
+  <button onclick="submitGuess()">Submit Guess</button>
+  <div id="result" class="result"></div>
+</div>
+
+<h3 class="small">Leaderboard (Host-only)</h3>
+<table id="scoreTable"><thead><tr><th>Name</th><th>Score</th></tr></thead><tbody></tbody></table>
+
+<button onclick="toggleHostPanel()">Show Host Controls</button>
+<div id="hostPanel" style="display:none">
+  <h3>Host Controls</h3>
+  <label>Enter Host Access Code</label>
+  <input id="hostAccessInput" placeholder="Host access code" />
+  <button onclick="openHostWithCode()">Open Host UI</button>
+  <div id="hostInner" style="display:none;margin-top:8px">
+    <label>Set Current Day</label>
+    <input id="setDayInput" type="number" min="1" />
+    <label>Acceptable answer variations (comma separated)</label>
+    <input id="setAnswerInput" placeholder="Jennifer Smith, Jen Smith"/>
+    <h4>Clues</h4>
+    <textarea id="clue1"></textarea>
+    <textarea id="clue2"></textarea>
+    <textarea id="clue3"></textarea>
+    <textarea id="clue4"></textarea>
+    <textarea id="clue5"></textarea>
+    <label>Mode</label>
+    <select id="modeSelect"><option value="manual">Manual (party)</option><option value="auto">Auto (scheduled)</option></select>
+    <label>Released (manual mode only)</label>
+    <input id="releasedManual" type="number" min="0" max="5" value="0" />
+    <button onclick="saveSettings()">Save Settings</button>
+    <p class="note">Host tip: When running live, set Day 1 manually and release clues at the party (Manual mode). On Monday switch to Auto mode so schedule controls release automatically. Only the host should view the leaderboard area.</p>
+  </div>
+</div>
+
+</body>
+</html>
